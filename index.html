@@ -498,6 +498,7 @@ var APP_BUILD_ID = "20260930-sintonia-app";
         <div class="card">
           <div class="label-caps">Código Postal Digital</div>
           <div id="postal-value" class="value-lg">a calcular...</div>
+          <div id="postal-note" class="msg" style="margin-top:4px;"></div>
 
           <div class="divider"></div>
           <div class="label-caps">Plus Code (Open Location Code)</div>
@@ -506,6 +507,7 @@ var APP_BUILD_ID = "20260930-sintonia-app";
           <div class="divider"></div>
           <div class="label-caps">Divisão administrativa</div>
           <div id="province-value" class="value-plain">a identificar...</div>
+          <div id="divisao-lista" class="stack-sm" style="margin-top:4px;"></div>
 
           <div class="divider"></div>
           <div class="grid-2">
@@ -1578,6 +1580,71 @@ function urlSegura(u) {
 /** Cabeçalhos para as Edge Functions: sempre com a sessão (as funções com verify_jwt recusam a chave pública sozinha). */
 function cabecalhosFuncao() {
   return { 'Content-Type': 'application/json', 'apikey': ANON_KEY, 'Authorization': 'Bearer ' + (session && session.access_token ? session.access_token : ANON_KEY) };
+}
+
+// Chama uma Edge Function e nunca rebenta: devolve { ok, status, data }.
+// status 0 = não chegou ao servidor (sem rede ou o pedido foi bloqueado).
+function pedirFuncao(caminho, corpo) {
+  return fetch(SUPABASE_URL + '/functions/v1/' + caminho, { method: 'POST', headers: cabecalhosFuncao(), body: JSON.stringify(corpo) })
+    .then(function(r) {
+      return r.text().then(function(t) {
+        var data = null;
+        try { data = t ? JSON.parse(t) : null; } catch (e) { data = null; }
+        return { ok: r.ok, status: r.status, data: data };
+      });
+    }, function() { return { ok: false, status: 0, data: null }; });
+}
+
+// Porque é que um pedido falhou, em português simples (aparece no ecrã).
+function motivoFalha(res) {
+  if (!res || res.status === 0) return 'sem ligação ao servidor';
+  if (res.status === 401) return 'a sessão expirou: sai e entra outra vez';
+  if (res.status === 429) return 'demasiados pedidos seguidos: espera um minuto';
+  var detalhe = res.data && (res.data.error || res.data.message || res.data.msg);
+  return 'erro do servidor (' + res.status + ')' + (detalhe ? ': ' + String(detalhe).slice(0, 120) : '');
+}
+
+// Divisão administrativa a partir da resposta da LocationIQ (as mesmas regras da app).
+function lerDivisao(geo) {
+  var a = (geo && geo.address) || {};
+  function primeiro() {
+    for (var i = 0; i < arguments.length; i++) {
+      var v = a[arguments[i]];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return null;
+  }
+  return {
+    provincia: primeiro('state', 'region'),
+    municipio: primeiro('municipality', 'county', 'city', 'town'),
+    bairro: primeiro('suburb', 'neighbourhood', 'quarter', 'residential', 'city_district', 'village', 'hamlet'),
+    rua: primeiro('road', 'pedestrian', 'street')
+  };
+}
+
+// Código Postal Digital calculado no navegador (igual à função generate-postal-code,
+// esquema 2, sem o "-N" que só o servidor sabe). Serve para mostrar logo um código
+// "provisório" enquanto o servidor confirma, e se o servidor não responder.
+function codigoPostalProvisorio(lat, lng, provincia, pais) {
+  var CONTROLO = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+  var GRELHA = CONTROLO + 'L';
+  var sigla = provincia ? String(provincia).substring(0, 3).toUpperCase() : 'XXX';
+  var latMin = -90, latMax = 90, lngMin = -180, lngMax = 180, bits = '', eLng = true;
+  for (var i = 0; i < 40; i++) {
+    var meio;
+    if (eLng) { meio = (lngMin + lngMax) / 2; if (lng >= meio) { bits += '1'; lngMin = meio; } else { bits += '0'; lngMax = meio; } }
+    else { meio = (latMin + latMax) / 2; if (lat >= meio) { bits += '1'; latMin = meio; } else { bits += '0'; latMax = meio; } }
+    eLng = !eLng;
+  }
+  var grelha = '';
+  for (var j = 0; j < bits.length; j += 5) grelha += GRELHA[parseInt(bits.substring(j, j + 5), 2)];
+  var texto = sigla + '-' + grelha, soma = 0;
+  for (var k = 0; k < texto.length; k++) {
+    var idx = CONTROLO.indexOf(texto[k]);
+    soma = (soma + (idx >= 0 ? idx + 1 : texto.charCodeAt(k)) * (k + 1)) % 9973;
+  }
+  var chk = ((soma % 97) + 1).toString().padStart(2, '0');
+  return String(pais || 'AO').trim().toUpperCase() + '-' + texto + '-' + chk;
 }
 var alRealtimeClient = null;
 var realtimeDeliveryChannels = {};
@@ -3699,30 +3766,59 @@ btn.addEventListener('click', function() {
     });
     wireQrActions('qr-code', 'btn-guardar-qr-mapa', 'btn-partilhar-qr-mapa', 'codigo-postal-angola-localiza.png');
 
-    fetch(SUPABASE_URL + '/functions/v1/geocode?action=reverse', { method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': ANON_KEY, 'Authorization': 'Bearer ' + session.access_token }, body: JSON.stringify({ latitude: lat, longitude: lng }) })
-      .then(function(r) { return r.json(); })
-      .then(function(geo) {
-        var addr = geo.address || {};
-        var province = addr.state || addr.region || addr.county || null;
-        var municipality = addr.city || addr.town || addr.municipality || addr.county || null;
-        var comuna = addr.suburb || addr.neighbourhood || addr.quarter || addr.village || null;
-        lastLocation.province_name = province;
-        lastLocation.municipality_name = municipality;
-        lastLocation.comuna_name = comuna;
-        var partesLocalizacao = [province, municipality, comuna].filter(Boolean);
-        document.getElementById('province-value').textContent = partesLocalizacao.length ? partesLocalizacao.join(', ') : 'não identificada';
-        return fetch(SUPABASE_URL + '/functions/v1/generate-postal-code', {
-          method: 'POST', headers: cabecalhosFuncao(),
-          body: JSON.stringify({ latitude: lat, longitude: lng, province_name: province })
+    // Os dois passos são independentes: se um falha, o outro continua e o ecrã diz porquê.
+    var esteLocal = lastLocation;
+    var notaCp = document.getElementById('postal-note');
+    var listaDivisao = document.getElementById('divisao-lista');
+    listaDivisao.innerHTML = '';
+    notaCp.textContent = '';
+    function mostrarProvisorio(provincia, motivo) {
+      document.getElementById('postal-value').textContent = codigoPostalProvisorio(lat, lng, provincia, (session && session.country_code) || 'AO');
+      notaCp.textContent = 'Provisório (calculado neste aparelho)' + (motivo ? ' — não confirmado: ' + motivo + '.' : '. A confirmar com o servidor…');
+    }
+    mostrarProvisorio(null, null);
+
+    pedirFuncao('geocode?action=reverse', { latitude: lat, longitude: lng })
+      .then(function(res) {
+        if (lastLocation !== esteLocal) return null;
+        var d = res.ok ? lerDivisao(res.data) : null;
+        if (!d || !(d.provincia || d.municipio || d.bairro || d.rua)) {
+          document.getElementById('province-value').textContent = res.ok ? 'não identificada neste ponto' : 'não identificada: ' + motivoFalha(res);
+          return null;
+        }
+        esteLocal.province_name = d.provincia;
+        esteLocal.municipality_name = d.municipio;
+        esteLocal.comuna_name = d.bairro;
+        esteLocal.street_name = d.rua;
+        document.getElementById('province-value').textContent = '';
+        [['Província', d.provincia], ['Município', d.municipio], ['Bairro', d.bairro], ['Rua', d.rua]].forEach(function(par) {
+          var linha = document.createElement('div');
+          var nome = document.createElement('span');
+          nome.className = 'label-caps';
+          nome.textContent = par[0] + ': ';
+          var valor = document.createElement('span');
+          valor.className = 'value-plain';
+          valor.textContent = par[1] || '—';
+          linha.appendChild(nome);
+          linha.appendChild(valor);
+          listaDivisao.appendChild(linha);
         });
+        return d.provincia;
       })
-      .then(function(r) { return r.json(); })
-      .then(function(data) {
-        document.getElementById('postal-value').textContent = data.postal_code || 'erro';
-        lastLocation.postal_code = data.postal_code;
-      }).catch(function() {
-        document.getElementById('province-value').textContent = 'erro ao identificar';
-        document.getElementById('postal-value').textContent = 'erro de ligação';
+      .then(function(provincia) {
+        if (lastLocation !== esteLocal) return;
+        mostrarProvisorio(provincia, null);
+        return pedirFuncao('generate-postal-code', { latitude: lat, longitude: lng, province_name: provincia, country_code: (session && session.country_code) || 'AO' })
+          .then(function(res) {
+            if (lastLocation !== esteLocal) return;
+            if (res.ok && res.data && res.data.postal_code) {
+              document.getElementById('postal-value').textContent = res.data.postal_code;
+              notaCp.textContent = 'Confirmado pelo servidor.';
+              esteLocal.postal_code = res.data.postal_code;
+            } else {
+              mostrarProvisorio(provincia, motivoFalha(res));
+            }
+          });
       });
   }, function(err) {
     btn.innerHTML = '📍 Obter a minha localização';
@@ -6941,28 +7037,38 @@ function campoCaptureGps() {
     document.getElementById('campo-chips').textContent = 'a identificar...';
     document.getElementById('campo-codigo-previsto').textContent = 'a calcular...';
 
-    fetch(SUPABASE_URL + '/functions/v1/geocode?action=reverse', { method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': ANON_KEY, 'Authorization': 'Bearer ' + session.access_token }, body: JSON.stringify({ latitude: lat, longitude: lng }) })
-      .then(function(r) { return r.json(); }).then(function(geo) {
-        var a = geo.address || {};
-        var province = a.state || a.region || a.county || null;
-        var municipality = a.city || a.town || a.municipality || null;
-        campoLocation.provinceName = province;
+    pedirFuncao('geocode?action=reverse', { latitude: lat, longitude: lng })
+      .then(function(res) {
+        if (!res.ok) {
+          document.getElementById('campo-chips').textContent = 'província não identificada: ' + motivoFalha(res);
+          return null;
+        }
+        var a = (res.data && res.data.address) || {};
+        var d = lerDivisao(res.data);
+        campoLocation.provinceName = d.provincia;
         document.getElementById('campo-chips').textContent =
-          (province ? 'Província do ' + province : 'província não identificada') +
-          (municipality ? ' · Município do ' + municipality : '');
+          (d.provincia ? 'Província do ' + d.provincia : 'província não identificada') +
+          (d.municipio ? ' · Município do ' + d.municipio : '') +
+          (d.bairro ? ' · ' + d.bairro : '') +
+          (d.rua ? ' · ' + d.rua : '');
         // Guarda a sugestão externa (mesmo serviço que já pagamos, sem custo extra) — só
         // é usada mais abaixo se a nossa própria base não tiver nada por perto para sugerir.
         campoLocation.sugestaoRuaExterna = a.road || null;
         campoLocation.sugestaoBairroExterna = a.suburb || a.neighbourhood || a.quarter || a.residential || null;
         campoTentarInjetarSugestaoExterna();
-        return fetch(SUPABASE_URL + '/functions/v1/generate-postal-code', {
-          method: 'POST', headers: cabecalhosFuncao(),
-          body: JSON.stringify({ latitude: lat, longitude: lng, province_name: province })
+        return d.provincia;
+      })
+      .then(function(provincia) {
+        return pedirFuncao('generate-postal-code', { latitude: lat, longitude: lng, province_name: provincia }).then(function(res) {
+          if (res.ok && res.data && res.data.postal_code) {
+            document.getElementById('campo-codigo-previsto').textContent = res.data.postal_code;
+            campoLocation.postalCodePreview = res.data.postal_code;
+          } else {
+            document.getElementById('campo-codigo-previsto').textContent =
+              codigoPostalProvisorio(lat, lng, provincia) + ' (provisório — ' + motivoFalha(res) + ')';
+          }
         });
-      }).then(function(r) { return r.json(); }).then(function(data) {
-        document.getElementById('campo-codigo-previsto').textContent = data.postal_code || 'erro';
-        campoLocation.postalCodePreview = data.postal_code;
-      }).catch(function() { document.getElementById('campo-chips').textContent = 'erro ao identificar'; });
+      });
 
     fetch(SUPABASE_URL + '/functions/v1/field-service?action=check_duplicates', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'apikey': ANON_KEY, 'Authorization': 'Bearer ' + session.access_token },

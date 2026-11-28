@@ -31,9 +31,11 @@ const pedidos = [];
 let respostaStorage = { status: 200, body: { Key: 'ok' } };
 let respostaMudarPais = null;
 let estadoMotorista = { application: null, profile: null };
+let respostaGeocode = { status: 200, body: {} };
+let respostaCodigoPostal = { status: 200, body: {} };
 
-async function abrir(query = '') {
-  const context = await browser.newContext({ serviceWorkers: 'block' });
+async function abrir(query = '', opcoes = {}) {
+  const context = await browser.newContext({ serviceWorkers: 'block', ...opcoes });
   const page = await context.newPage();
   const erros = [];
   page.on('pageerror', (e) => erros.push(String(e)));
@@ -69,6 +71,14 @@ async function abrir(query = '') {
     if (u.pathname.endsWith('/functions/v1/driver-kyc') && u.searchParams.get('action') === 'set_online') return json({ ok: true, online: JSON.parse(corpo).online });
     if (u.pathname.startsWith('/storage/v1/object/')) return json(respostaStorage.body, respostaStorage.status);
     if (u.pathname.endsWith('/functions/v1/signing-keys')) return json({ ok: true });
+    if (u.pathname.endsWith('/functions/v1/geocode')) {
+      if (respostaGeocode === 'sem-rede') return route.abort();
+      return json(respostaGeocode.body, respostaGeocode.status);
+    }
+    if (u.pathname.endsWith('/functions/v1/generate-postal-code')) {
+      if (respostaCodigoPostal === 'sem-rede') return route.abort();
+      return json(respostaCodigoPostal.body, respostaCodigoPostal.status);
+    }
     if (u.pathname.endsWith('/functions/v1/sync')) {
       const ops = JSON.parse(corpo).operations;
       return json({ results: ops.map((o) => ({ operation_id: o.operation_id, status: 'FAILED', error: 'recusada no teste' })) });
@@ -366,6 +376,69 @@ await teste('motorista: candidatura recusada mostra o motivo e o formulário; ap
   const p = pedidos.filter((x) => x.url.includes('driver-kyc?action=set_online')).pop();
   assert.deepEqual(JSON.parse(p.corpo), { online: true });
   estadoMotorista = { application: null, profile: null };
+  await context.close();
+});
+
+const HUAMBO = { latitude: -12.80328, longitude: 15.74406, accuracy: 5 };
+async function localizar(page) {
+  await page.evaluate((t) => {
+    window.session = { access_token: t, email: 't@exemplo.ao' };
+    // Bibliotecas de fora (mapa e QR) não carregam nos testes.
+    window.QRCode = function () {};
+    window.garantirMapa = function () {};
+    document.getElementById('btn-locate').click();
+  }, TOKEN);
+}
+const texto = (page, id) => page.evaluate((i) => document.getElementById(i).textContent, id);
+
+await teste('Mapa: divisão completa (província, município, bairro, rua) e código confirmado pelo servidor', async () => {
+  respostaGeocode = { status: 200, body: { address: { state: 'Huambo', county: 'Huambo', suburb: 'Cidade Alta', road: 'Rua Dr. António Agostinho Neto' } } };
+  respostaCodigoPostal = { status: 200, body: { postal_code: 'AO-HUA-MNFQPN2S-5-95' } };
+  const { page, erros, context } = await abrir('', { geolocation: HUAMBO, permissions: ['geolocation'] });
+  await localizar(page);
+  await page.waitForFunction(() => document.getElementById('postal-note').textContent.includes('Confirmado'));
+  assert.equal(await texto(page, 'postal-value'), 'AO-HUA-MNFQPN2S-5-95');
+  const divisao = await texto(page, 'divisao-lista');
+  for (const parte of ['Província: Huambo', 'Município: Huambo', 'Bairro: Cidade Alta', 'Rua: Rua Dr. António Agostinho Neto']) assert.ok(divisao.includes(parte), divisao);
+  const pedido = JSON.parse(pedidos.filter((p) => p.url.includes('/generate-postal-code')).pop().corpo);
+  assert.equal(pedido.province_name, 'Huambo');
+  assert.deepEqual(erros, []);
+  await context.close();
+});
+
+await teste('Mapa: se a divisão falha, o código postal continua (e diz porquê); nunca "erro de ligação"', async () => {
+  respostaGeocode = { status: 401, body: { error: 'sessao invalida' } };
+  respostaCodigoPostal = { status: 200, body: { postal_code: 'AO-XXX-MNFQPN2S-77' } };
+  const { page, context } = await abrir('', { geolocation: HUAMBO, permissions: ['geolocation'] });
+  await localizar(page);
+  await page.waitForFunction(() => document.getElementById('postal-note').textContent.includes('Confirmado'));
+  assert.equal(await texto(page, 'postal-value'), 'AO-XXX-MNFQPN2S-77');
+  assert.match(await texto(page, 'province-value'), /não identificada: a sessão expirou/);
+  const html = await page.content();
+  assert.ok(!html.includes('erro de ligação') && !html.includes('erro ao identificar'));
+  await context.close();
+});
+
+await teste('Mapa: sem ligação ao servidor mostra o código provisório calculado no navegador', async () => {
+  respostaGeocode = 'sem-rede';
+  respostaCodigoPostal = 'sem-rede';
+  const { page, context } = await abrir('', { geolocation: HUAMBO, permissions: ['geolocation'] });
+  await localizar(page);
+  await page.waitForFunction(() => document.getElementById('postal-note').textContent.includes('sem ligação'));
+  assert.match(await texto(page, 'postal-value'), /^AO-XXX-MNFQPN2S-\d{2}$/);
+  assert.match(await texto(page, 'postal-note'), /Provisório .* não confirmado: sem ligação ao servidor/);
+  assert.match(await texto(page, 'province-value'), /não identificada: sem ligação ao servidor/);
+  await context.close();
+});
+
+await teste('Mapa: se só o código postal falha, fica o provisório com a província e o motivo', async () => {
+  respostaGeocode = { status: 200, body: { address: { state: 'Huambo' } } };
+  respostaCodigoPostal = { status: 500, body: { error: 'falhou' } };
+  const { page, context } = await abrir('', { geolocation: HUAMBO, permissions: ['geolocation'] });
+  await localizar(page);
+  await page.waitForFunction(() => document.getElementById('postal-note').textContent.includes('erro do servidor'));
+  assert.match(await texto(page, 'postal-value'), /^AO-HUA-MNFQPN2S-\d{2}$/);
+  assert.match(await texto(page, 'postal-note'), /erro do servidor \(500\): falhou/);
   await context.close();
 });
 
