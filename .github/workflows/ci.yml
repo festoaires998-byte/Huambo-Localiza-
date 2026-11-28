@@ -59,7 +59,8 @@ jobs:
           PY
 
   browser-tests:
-    runs-on: ubuntu-latest
+    # O Playwright ainda não instala o Chromium no Ubuntu 26.04 (o ubuntu-latest atual).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
